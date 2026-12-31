@@ -9,13 +9,14 @@ a data set: the generators are deterministic, and the statistics of the Join Ord
 
 ## Requirements
 
-- Linux on a 64-bit machine (we used an Amazon EC2 c8g.metal-24xl instance with 96 Graviton4 cores and 192 GiB of memory,
-  running Ubuntu 26.04)
+- Linux or macOS on a 64-bit machine (we used an Amazon EC2 c8g.metal-24xl instance with 96 Graviton4 cores and 192 GiB
+  of memory, running Ubuntu 26.04)
 - a C++20 compiler and CMake 3.20 or newer (we used GCC 15.2 and CMake 4.2; Clang also works)
 - Python 3.8 or newer, without additional packages
-- memory: 64 GiB of free memory. TDBypass with all extensions needs 58 GiB for query 36 of Nested Joins with n = 16, 25 GiB
-  for query 42 and at most 8 GiB for every other query. The other steps used up to 37 GiB with 96 parallel runs; fewer
-  parallel runs need less.
+- on macOS, `xcode-select --install` provides the compiler and Python, and `brew install cmake` provides CMake
+- memory: less than 8 GiB for the quick test and 64 GiB for the full run. TDBypass with all extensions needs 58 GiB for
+  query 36 of Nested Joins with n = 16, 25 GiB for query 42 and at most 8 GiB for every other query. The other steps used
+  up to 37 GiB with 96 parallel runs; fewer parallel runs need less.
 
 ## Quick test
 
@@ -32,6 +33,11 @@ queries.
 This runs the experiments of the paper one after the other and prints the tables, which are also stored in
 `results/tables.txt`. It takes about an hour on our machine. With fewer cores, mainly `costs` and `times` take longer,
 because FIX needs about 4 to 15 seconds for each query with n = 10.
+
+With less than 64 GiB of memory, run the first 35 queries only, which leaves out the two largest ones. The numbers then
+differ from the paper because they average over fewer queries:
+
+    QUERIES=35 OUT=results_35 ./reproduce.sh
 
 You can run the steps separately, for example `./reproduce.sh costs times`. A step skips the CSV files that already
 exist, so an interrupted run continues where it stopped. To repeat an experiment, delete its CSV files.

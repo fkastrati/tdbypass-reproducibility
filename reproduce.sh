@@ -5,9 +5,16 @@ set -eu
 cd "$(dirname "$0")"
 
 queries=${QUERIES:-50}
-jobs=${JOBS:-$(nproc)}
+cores=$(getconf _NPROCESSORS_ONLN)
+jobs=${JOBS:-$cores}
+# Linux reports the memory in /proc/meminfo, macOS with sysctl.
+if [ -r /proc/meminfo ]; then
+  memory_gib=$(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+else
+  memory_gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+fi
 # With all extensions, a query with n = 16 needs up to 58 GiB of memory.
-large_jobs=${LARGE_JOBS:-$(awk '/MemTotal/ {jobs = int($2 / 67108864); print (jobs > 1 ? jobs : 1)}' /proc/meminfo)}
+large_jobs=${LARGE_JOBS:-$(( memory_gib >= 64 ? memory_gib / 64 : 1 ))}
 export OUT=${OUT:-results}
 
 deep="nested-joins nested-joins-maps selections selections-maps"
@@ -73,7 +80,7 @@ times() {
     for w in $deep $conditional; do
       echo "times/fix10/$w.$q build/compare --workload $w --sizes 10 --first-query $q --queries 1 --algorithm FIX"
     done
-  done | in_parallel "${FIX_JOBS:-$(( ($(nproc) + 3) / 4 ))}"
+  done | in_parallel "${FIX_JOBS:-$(( (cores + 3) / 4 ))}"
 }
 
 # Table 7: the numbers of expansions. Tables 8 and 9: the times, one run at a time. B alone runs up to n = 12.
