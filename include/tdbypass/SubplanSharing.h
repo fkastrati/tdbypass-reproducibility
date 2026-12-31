@@ -21,7 +21,6 @@
 namespace tdbypass
 {
 
-inline constexpr int MAX_UNIT_PREDICATES = 16;
 inline constexpr int MAX_JOIN_UNIT_PREDICATES = 16;
 inline constexpr int MAX_PENDING_COMPOSITES = 4;
 
@@ -92,9 +91,9 @@ struct BasicUnitDecisions
         return next;
     }
 
-    BasicUnitKey<with_composites> key(UInt64 literals) const
+    BasicUnitKey<with_composites> key(AssignmentKey literals) const
     {
-        return {(literals >> 32 << 48) | ((literals & 0xFFFF) << 32) | (UInt64{on_true} << 16) | on_false, leaders, composites};
+        return {UInt64{literals} << 32 | UInt64{on_true} << 16 | on_false, leaders, composites};
     }
 
 private:
@@ -110,91 +109,93 @@ private:
     }
 };
 
-/// A cost, or the largest budget it exceeded and a lower bound, in 16 bytes.
+/// A cost, stored as a negative number, or a lower bound.
 class JoinCost
 {
 public:
-    bool known() const { return std::isnan(failed_bound); }
+    bool known() const { return std::signbit(value); }
 
-    double cost() const { return cost_or_budget; }
+    double cost() const { return -value; }
 
-    double lowerBound() const { return known() ? cost_or_budget : failed_bound; }
+    double lowerBound() const { return std::abs(value); }
 
-    bool exceeds(double budget) const { return !known() && (budget <= cost_or_budget || failed_bound > budget); }
+    bool exceeds(double budget) const { return value > budget; }
 
-    void record(double cost)
-    {
-        cost_or_budget = cost;
-        failed_bound = std::numeric_limits<double>::quiet_NaN();
-    }
+    void record(double cost) { value = -cost; }
 
     void recordFailure(double budget, double bound)
     {
-        cost_or_budget = budget;
-        failed_bound = std::max(failed_bound, bound);
+        value = std::max({value, bound, std::nextafter(budget, std::numeric_limits<double>::infinity())});
     }
 
 private:
-    double cost_or_budget = -std::numeric_limits<double>::infinity();
-    double failed_bound = 0.0;
+    double value = 0.0;
 };
 
-/// Open addressing: a lookup reads one cache line where a node-based map reads several.
-template <typename Key, typename Hash>
-class FlatCosts
+/// The costs of join units, one per cache line. At its largest size of 512 MiB, it forgets the oldest cost of a bucket.
+template <typename Key>
+class JoinCostCache
 {
 public:
-    explicit FlatCosts(Key vacant_)
-        : vacant(vacant_)
-    {
-    }
-
+    /// The reference is valid until the next call.
     JoinCost & findOrInsert(const Key & key)
     {
-        if ((size + 1) * 4 > slots.size() * 3)
+        if (cost_count * 2 > buckets.size() * costs_per_bucket && buckets.size() < most_buckets)
             grow();
-        for (size_t at = home(key);; at = (at + 1) & (slots.size() - 1))
+        for (Slot & slot : buckets[home(key)].slots)
         {
-            Slot & slot = slots[at];
             if (slot.key == key)
                 return slot.cost;
-            if (slot.key == vacant)
+        }
+        return insert(key);
+    }
+
+private:
+    static constexpr int costs_per_bucket = 4;
+    static constexpr size_t most_buckets = size_t{1} << 21;
+
+    /// The vacant key has no predicates, which no join unit has.
+    struct Slot
+    {
+        Key key{};
+        JoinCost cost;
+    };
+
+    struct alignas(256) Bucket
+    {
+        std::array<Slot, costs_per_bucket> slots{};
+    };
+
+    using Buckets = std::vector<Bucket, HugePageAllocator<Bucket>>;
+
+    size_t home(const Key & key) const { return memoHash(key) >> (64 - std::countr_zero(buckets.size())); }
+
+    JoinCost & insert(const Key & key)
+    {
+        Bucket & bucket = buckets[home(key)];
+        cost_count += bucket.slots.back().key == Key{};
+        std::move_backward(bucket.slots.begin(), bucket.slots.end() - 1, bucket.slots.end());
+        bucket.slots.front() = {key, JoinCost{}};
+        return bucket.slots.front().cost;
+    }
+
+    void grow()
+    {
+        Buckets previous(buckets.size() * 2);
+        previous.swap(buckets);
+        cost_count = 0;
+        for (const Bucket & bucket : previous)
+        {
+            for (const Slot & slot : bucket.slots)
             {
-                slot = {key, JoinCost{}};
-                ++size;
-                return slot.cost;
+                if (!(slot.key == Key{}))
+                    insert(slot.key) = slot.cost;
             }
         }
     }
 
-private:
-    struct Slot
-    {
-        Key key;
-        JoinCost cost;
-    };
-
-    using Slots = std::vector<Slot, HugePageAllocator<Slot>>;
-
-    size_t home(const Key & key) const { return (Hash{}(key) * 0x9E3779B97F4A7C15ull) >> shift; }
-
-    void grow()
-    {
-        Slots previous(slots.empty() ? 256 : slots.size() * 2, Slot{vacant, JoinCost{}});
-        previous.swap(slots);
-        shift = 64 - std::countr_zero(slots.size());
-        size = 0;
-        for (const Slot & slot : previous)
-        {
-            if (!(slot.key == vacant))
-                findOrInsert(slot.key) = slot.cost;
-        }
-    }
-
-    Key vacant;
-    Slots slots;
-    int shift = 64;
-    size_t size = 0;
+    Buckets buckets{64};
+    size_t cost_count = 0;
 };
 
 template <typename Costs, Extensions extensions>
@@ -345,14 +346,14 @@ private:
         }
         const auto [pending_units, pending_factor] = streams.pendingUnits(unit.component, unit.partner);
         const JoinUnitKey key{
-            unit.predicates,
             both,
             unit.component,
-            static_cast<PredicateSet>(guards | pending_units),
+            static_cast<UInt16>(unit.predicates),
+            static_cast<UInt16>(guards | pending_units),
+            static_cast<UInt16>(streams.getPending()),
             pending_factor,
             streams.getAvailable(),
             residual.leaves,
-            streams.getPending(),
             streams.rowsOf(unit.component),
             streams.rowsOf(unit.partner)};
         return key;
@@ -360,30 +361,26 @@ private:
 
     struct JoinUnitKey
     {
-        PredicateSet predicates;
         RelationSet relations;
         RelationSet component;
-        PredicateSet guards;
+        UInt16 predicates;
+        UInt16 guards;
+        UInt16 pending;
         double pending_factor;
         MapSet available;
         LeafSet residual;
-        PredicateSet pending;
         double component_rows;
         double partner_rows;
 
         bool operator==(const JoinUnitKey &) const = default;
-    };
 
-    struct JoinUnitHash
-    {
-        size_t operator()(const JoinUnitKey & key) const
+        friend UInt64 memoHash(const JoinUnitKey & key)
         {
-            UInt64 hash = (UInt64{key.predicates} << 32 | key.relations) * 0x9E3779B97F4A7C15ull;
+            UInt64 hash = (UInt64{key.component} << 32 | key.relations) * 0x9E3779B97F4A7C15ull;
             for (const UInt64 part :
-                 {UInt64{key.component} << 32 | key.guards,
+                 {UInt64{key.predicates} << 32 | UInt64{key.guards} << 16 | key.pending,
                   static_cast<UInt64>(key.available),
                   static_cast<UInt64>(key.residual),
-                  UInt64{key.pending},
                   std::bit_cast<UInt64>(key.component_rows),
                   std::bit_cast<UInt64>(key.partner_rows),
                   std::bit_cast<UInt64>(key.pending_factor)})
@@ -582,17 +579,17 @@ private:
             size = 0;
         }
 
-        JoinCost & findOrInsert(UInt64 key)
+        JoinCost & findOrInsert(AssignmentKey key)
         {
             if ((size + 1) * 2 > slots.size())
                 grow();
             const size_t mask = slots.size() - 1;
-            for (size_t at = (key * 0x9E3779B97F4A7C15ull) >> shift;; at = (at + 1) & mask)
+            for (size_t at = memoHash(key) >> shift;; at = (at + 1) & mask)
             {
                 Slot & slot = slots[at];
                 if (slot.stamp != stamp)
                 {
-                    slot = {key, JoinCost{}, stamp};
+                    slot = {key, stamp, JoinCost{}};
                     ++size;
                     return slot.cost;
                 }
@@ -604,9 +601,9 @@ private:
     private:
         struct Slot
         {
-            UInt64 key = 0;
-            JoinCost cost;
+            AssignmentKey key = 0;
             UInt32 stamp = 0;
+            JoinCost cost;
         };
 
         void grow()
@@ -862,8 +859,7 @@ private:
     mutable std::array<Unit, MAX_RELATIONS> group_buffer{};
     std::unordered_map<TupleKey, double, TupleHash> costs_per_tuple;
     std::unordered_map<PredicateSet, double> probabilities;
-    /// The vacant key has no predicates, which no join unit has.
-    FlatCosts<JoinUnitKey, JoinUnitHash> join_costs{JoinUnitKey{}};
+    JoinCostCache<JoinUnitKey> join_costs;
     InnerCosts inner_costs;
 };
 

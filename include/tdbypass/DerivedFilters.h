@@ -29,7 +29,7 @@ struct DerivedFilter
     std::string text;
 };
 
-/// At most 32 - n filters, which fit into the free bits of the 64-bit memo key.
+/// At most 32 - n filters, which share a word of the memo key with the n implied predicates.
 class DerivedFilters
 {
 public:

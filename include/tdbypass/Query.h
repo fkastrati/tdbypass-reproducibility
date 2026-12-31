@@ -233,7 +233,9 @@ inline double conditionProbability(const Query & query)
         * equalitiesFactor(query, query.equalities, query.equalities);
 }
 
-using AssignmentKey = UInt64;
+/// Two bits per predicate, for at most 16 predicates.
+using AssignmentKey = UInt32;
+inline constexpr int MAX_KEY_PREDICATES = 16;
 
 struct Assignment
 {
@@ -247,10 +249,7 @@ struct Assignment
     }
 
     /// A pending literal is false with its two bits swapped, a code of its own.
-    constexpr AssignmentKey key(PredicateSet pending) const
-    {
-        return (UInt64{static_cast<PredicateSet>(assigned & ~pending)} << 32) | (satisfied | pending);
-    }
+    constexpr AssignmentKey key(PredicateSet pending) const { return (assigned & ~pending) << MAX_KEY_PREDICATES | satisfied | pending; }
 };
 
 }

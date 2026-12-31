@@ -13,8 +13,8 @@ if [ -r /proc/meminfo ]; then
 else
   memory_gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 fi
-# With all extensions, a query with n = 16 needs up to 58 GiB of memory.
-large_jobs=${LARGE_JOBS:-$(( memory_gib >= 64 ? memory_gib / 64 : 1 ))}
+# With all extensions, a query with n = 16 needs up to 20 GiB of memory.
+large_jobs=${LARGE_JOBS:-$(( memory_gib >= 24 ? memory_gib / 24 : 1 ))}
 export OUT=${OUT:-results}
 
 deep="nested-joins nested-joins-maps selections selections-maps"

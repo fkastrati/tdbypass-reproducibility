@@ -44,7 +44,7 @@ class TDBypass
     /// A candidate's predicate is -1 for a unit, -2 - i for the derived filter i, and -40 for a cross product.
     static constexpr int first_filter = -2;
     static constexpr int cross_product_choice = -40;
-    using FirstCosts = std::array<double, MAX_UNIT_PREDICATES>;
+    using FirstCosts = std::array<double, MAX_KEY_PREDICATES>;
     static constexpr bool with_complements = extensions.complements;
     static constexpr bool with_units = extensions.anyUnits();
     static constexpr bool with_composites = extensions.composite_joins;
@@ -79,15 +79,16 @@ class TDBypass
     using Streams = BasicBundle<FalseJoin::Pending, with_units, with_filters, with_cross_products, with_counting>;
     using UnitKey = std::conditional_t<
         with_filters || with_cross_products || with_implications,
-        ExtendedKey<BasicUnitKey<with_composites>, with_filters, with_cross_products, with_implications>,
+        ExtendedKey<BasicUnitKey<with_composites>, with_filters || with_implications, with_cross_products>,
         BasicUnitKey<with_composites>>;
     using PlainKey = std::conditional_t<
-        with_cross_products || with_implications || with_counting,
-        ExtendedKey<AssignmentKey, false, with_cross_products, with_implications, with_counting>,
+        with_filters || with_cross_products || with_implications || with_counting,
+        ExtendedKey<AssignmentKey, with_filters || with_implications, with_cross_products, with_counting>,
         AssignmentKey>;
     using Key = std::conditional_t<with_units, UnitKey, PlainKey>;
+    using Entry = MemoEntry<Key, options.rising_budget>;
     /// The key is known before the streams are derived.
-    static constexpr bool key_is_assignment = std::is_same_v<Key, AssignmentKey> && !with_complements && !with_filters;
+    static constexpr bool key_is_assignment = std::is_same_v<Key, AssignmentKey> && !with_complements;
     using Decisions = std::conditional_t<with_units, BasicUnitDecisions<with_composites>, NoUnits>;
     using UnitChoice = std::conditional_t<with_units, Unit, NoUnits>;
     using Units = std::conditional_t<with_units, UnitEvaluator<Costs, extensions>, NoUnits>;
@@ -138,15 +139,11 @@ public:
 private:
     static const Query & withinLimits(const Query & query_)
     {
-        if (query_.predicateCount() > MAX_PREDICATES || query_.relationCount() > MAX_RELATIONS)
+        if (query_.predicateCount() > MAX_KEY_PREDICATES || query_.relationCount() > MAX_RELATIONS)
         {
             throw std::length_error(
-                "TDBypass supports at most " + std::to_string(MAX_PREDICATES) + " predicates and " + std::to_string(MAX_RELATIONS)
+                "TDBypass supports at most " + std::to_string(MAX_KEY_PREDICATES) + " predicates and " + std::to_string(MAX_RELATIONS)
                 + " relations");
-        }
-        if (with_units && query_.predicateCount() > MAX_UNIT_PREDICATES)
-        {
-            throw std::length_error("Units support at most " + std::to_string(MAX_UNIT_PREDICATES) + " predicates");
         }
         const auto relations = static_cast<RelationSet>((UInt64{1} << query_.relationCount()) - 1);
         for (const Predicate & predicate : query_.predicates)
@@ -300,10 +297,25 @@ private:
         Assignment assignment;
         [[no_unique_address]] Decisions decisions;
         [[no_unique_address]] Implied implied{};
-        bool is_terminal = false;
-        double plan_cost = NO_PLAN;
-        double failed_budget = NEVER_FAILED;
-        double lower_bound = 0.0;
+        bool has_plan = false;
+        bool exceeds_bound = false;
+        /// The cost of the plan or, without a plan, a lower bound.
+        double bound = 0.0;
+        [[no_unique_address]] decltype(Entry::failed_budget) failed_budget{};
+
+        void setPlan(double cost)
+        {
+            has_plan = true;
+            bound = cost;
+        }
+
+        void recall(const Entry & known)
+        {
+            has_plan = known.has_plan;
+            exceeds_bound = known.exceeds_bound;
+            bound = known.bound;
+            failed_budget = known.failed_budget;
+        }
     };
 
     /// A counting semijoin drops a component on the true branch (bit 0 of `drop`), the false branch (bit 1) or both.
@@ -393,7 +405,6 @@ private:
             state.bundle.countKey());
     }
 
-    /// Without units, the applied filters take the free bits above the n predicates.
     Key keyFor(
         const Assignment & assignment,
         PredicateSet pending,
@@ -403,48 +414,29 @@ private:
         [[maybe_unused]] Implied implied,
         [[maybe_unused]] UInt64 counts) const
     {
-        if constexpr (with_units)
+        const auto base = [&]
         {
-            const auto key = decisions.key(assignment.key(pending));
-            if constexpr (with_filters || with_cross_products || with_implications)
-            {
-                UnitKey extended{key};
-                if constexpr (with_filters)
-                    extended.filters = filters;
-                if constexpr (with_cross_products)
-                    extended.components = components;
-                if constexpr (with_implications)
-                    extended.implied = implied;
-                return extended;
-            }
+            if constexpr (with_units)
+                return decisions.key(assignment.key(pending));
             else
-            {
-                return key;
-            }
+                return assignment.key(pending);
+        }();
+        if constexpr (std::is_same_v<Key, std::remove_const_t<decltype(base)>>)
+        {
+            return base;
         }
         else
         {
-            AssignmentKey key = assignment.key(pending);
+            Key extended{base};
             if constexpr (with_filters)
-            {
-                if (filters != 0)
-                    key |= UInt64{filters} << (32 + query.predicateCount());
-            }
-            if constexpr (with_cross_products || with_implications || with_counting)
-            {
-                PlainKey extended{key};
-                if constexpr (with_cross_products)
-                    extended.components = components;
-                if constexpr (with_implications)
-                    extended.implied = implied;
-                if constexpr (with_counting)
-                    extended.counts = counts;
-                return extended;
-            }
-            else
-            {
-                return key;
-            }
+                extended.filters_and_implied = filters << query.predicateCount();
+            if constexpr (with_implications)
+                extended.filters_and_implied |= implied;
+            if constexpr (with_cross_products)
+                extended.components = components;
+            if constexpr (with_counting)
+                extended.counts = counts;
+            return extended;
         }
     }
 
@@ -705,17 +697,14 @@ private:
         Branch result{state.residual, state.assignment, state.decisions, state.implied};
         if (!value)
         {
-            result.is_terminal = true;
-            result.plan_cost = 0.0;
+            result.setPlan(0.0);
             return result;
         }
         const UInt32 filters = state.bundle.appliedFilters() | UInt32{1} << index;
         imply(result.residual, result.assignment, result.implied, filters);
         if (result.residual.isConstant())
         {
-            result.is_terminal = true;
-            result.plan_cost = result.residual.isFalse() ? 0.0 : filteredStreams(state, index).completionCost(query, costs);
-            result.lower_bound = result.plan_cost;
+            result.setPlan(result.residual.isFalse() ? 0.0 : filteredStreams(state, index).completionCost(query, costs));
             return result;
         }
         const Key key = keyFor(
@@ -726,13 +715,7 @@ private:
             componentsOf(state.bundle),
             result.implied,
             state.bundle.countKey());
-        if (const auto * known = memo.find(key))
-        {
-            result.plan_cost = known->plan_cost;
-            result.failed_budget = known->failed_budget;
-            if constexpr (options.lower_bounds)
-                result.lower_bound = known->lower_bound;
-        }
+        result.recall(memo.probe(key));
         return result;
     }
 
@@ -741,8 +724,7 @@ private:
         Branch result{state.residual, state.assignment, state.decisions, state.implied};
         if (!value)
         {
-            result.is_terminal = true;
-            result.plan_cost = 0.0;
+            result.setPlan(0.0);
             return result;
         }
         const auto [left, right] = crossedComponents(state, pair);
@@ -756,13 +738,7 @@ private:
             state.bundle.componentKey(merged),
             result.implied,
             state.bundle.countKey());
-        if (const auto * known = memo.find(key))
-        {
-            result.plan_cost = known->plan_cost;
-            result.failed_budget = known->failed_budget;
-            if constexpr (options.lower_bounds)
-                result.lower_bound = known->lower_bound;
-        }
+        result.recall(memo.probe(key));
         return result;
     }
 
@@ -771,9 +747,7 @@ private:
         Branch result{units.outcome(state.residual, unit, value), state.assignment, state.decisions.with(unit, value), state.implied};
         if (result.residual.isConstant())
         {
-            result.is_terminal = true;
-            result.plan_cost = result.residual.isFalse() ? 0.0 : unitStreams(state, unit, value).completionCost(query, costs);
-            result.lower_bound = result.plan_cost;
+            result.setPlan(result.residual.isFalse() ? 0.0 : unitStreams(state, unit, value).completionCost(query, costs));
             return result;
         }
         const bool joins = unit.partner != 0 && (!unit.composite || value);
@@ -792,13 +766,7 @@ private:
             components,
             result.implied,
             state.bundle.countKey());
-        if (const auto * known = memo.find(key))
-        {
-            result.plan_cost = known->plan_cost;
-            result.failed_budget = known->failed_budget;
-            if constexpr (options.lower_bounds)
-                result.lower_bound = known->lower_bound;
-        }
+        result.recall(memo.probe(key));
         return result;
     }
 
@@ -808,9 +776,7 @@ private:
         imply(result.residual, result.assignment, result.implied, state.bundle.appliedFilters());
         if (result.residual.isConstant())
         {
-            result.is_terminal = true;
-            result.plan_cost = terminalCost(state, predicate, value, result.residual, complement);
-            result.lower_bound = result.plan_cost;
+            result.setPlan(terminalCost(state, predicate, value, result.residual, complement));
             return result;
         }
         PredicateSet pending = 0;
@@ -824,11 +790,7 @@ private:
             componentsAfter(state, predicate, value || (with_complements && complement)),
             result.implied,
             state.bundle.countKey());
-        const auto & known = memo.probe(key);
-        result.plan_cost = known.plan_cost;
-        result.failed_budget = known.failed_budget;
-        if constexpr (options.lower_bounds)
-            result.lower_bound = known.lower_bound;
+        result.recall(memo.probe(key));
         return result;
     }
 
@@ -839,37 +801,23 @@ private:
         const Streams next = countedStreams(state, predicate, value);
         if (result.residual.isConstant())
         {
-            result.is_terminal = true;
-            result.plan_cost = result.residual.isFalse() ? 0.0 : next.completionCost(query, costs);
-            result.lower_bound = result.plan_cost;
+            result.setPlan(result.residual.isFalse() ? 0.0 : next.completionCost(query, costs));
             return result;
         }
         const Key key
             = keyFor(result.assignment, with_complements ? next.getPending() : 0, result.decisions, 0, 0, result.implied, next.countKey());
-        if (const auto * known = memo.find(key))
-        {
-            result.plan_cost = known->plan_cost;
-            result.failed_budget = known->failed_budget;
-            if constexpr (options.lower_bounds)
-                result.lower_bound = known->lower_bound;
-        }
+        result.recall(memo.probe(key));
         return result;
     }
 
     [[gnu::always_inline]] Outcome
     request(const SearchState & state, const Candidate & candidate, bool value, const Branch & branch, double budget)
     {
-        if (branch.plan_cost != NO_PLAN)
-        {
-            return {branch.plan_cost <= budget ? branch.plan_cost : NO_PLAN, branch.plan_cost};
-        }
-        if (budget < 0.0)
-            return {NO_PLAN, branch.lower_bound};
-        if (options.failed_budgets && branch.failed_budget >= budget)
-            return {NO_PLAN, branch.lower_bound};
-        if (options.lower_bounds && branch.lower_bound > budget)
-            return {NO_PLAN, branch.lower_bound};
-        if (options.rising_budget && branch.failed_budget != NEVER_FAILED)
+        if (branch.has_plan)
+            return {branch.bound <= budget ? branch.bound : NO_PLAN, branch.bound};
+        if (branch.bound > budget || (branch.exceeds_bound && branch.bound == budget))
+            return {NO_PLAN, branch.bound};
+        if constexpr (options.rising_budget)
         {
             /// Doubling could admit many cross products that the parent cannot afford.
             constexpr double growth = bounded_all ? 1.01 : 2.0;
@@ -906,8 +854,8 @@ private:
         double limit,
         double best_cost)
     {
-        double true_bound = true_branch.lower_bound;
-        double false_bound = false_branch.lower_bound;
+        double true_bound = true_branch.bound;
+        double false_bound = false_branch.bound;
         const auto failed = [&] { return Outcome{NO_PLAN, candidate.operator_cost + true_bound + false_bound}; };
 
         if constexpr (options.lower_bounds)
@@ -922,12 +870,12 @@ private:
         {
             true_first = candidate.predicate >= 0 && state.bundle.connectsComponents(query, candidate.predicate)
                 && std::popcount(false_branch.residual.leaves) + 1 >= std::popcount(state.residual.leaves);
-            if (false_branch.plan_cost != NO_PLAN)
+            if (false_branch.has_plan)
                 true_first = true;
         }
         const Branch & first = true_first ? true_branch : false_branch;
         const Branch & second = true_first ? false_branch : true_branch;
-        const double reserved = options.reservation ? second.lower_bound : 0.0;
+        const double reserved = options.reservation ? second.bound : 0.0;
         const Outcome first_result = request(state, candidate, true_first, first, limit - candidate.operator_cost - reserved);
         (true_first ? true_bound : false_bound) = first_result.lower_bound;
         if (!first_result.found())
@@ -999,7 +947,7 @@ private:
         const Key key = keyOf(state);
         if (!found)
             return {NO_PLAN, recordFailure(key, budget, cheapest_completion)};
-        auto & entry = memo.findOrInsert(key);
+        Entry & entry = memo.findOrInsert(key);
         PredicateSet stored = 0;
         if constexpr (with_units)
             stored = best.predicate == -1 ? best.unit.predicates : 0;
@@ -1379,12 +1327,10 @@ private:
         const double proven = options.lower_bounds ? std::max(budget, cheapest_completion) : budget;
         if constexpr (options.failed_budgets || options.lower_bounds)
         {
-            auto & entry = memo.findOrInsert(key);
-            /// A solved state stores its choice in place of the failed budget.
-            if (options.failed_budgets && !entry.hasPlan())
+            Entry & entry = memo.findOrInsert(key);
+            entry.raiseBound(proven, options.failed_budgets && proven == budget);
+            if constexpr (options.rising_budget)
                 entry.failed_budget = budget;
-            if constexpr (options.lower_bounds)
-                entry.lower_bound = std::max(entry.lower_bound, proven);
         }
         return proven;
     }
@@ -1436,7 +1382,7 @@ private:
     MapPrices map_prices;
     Cardinalities cardinalities;
     SymmetryClasses symmetry;
-    BasicMemoTable<Key> memo;
+    std::conditional_t<(sizeof(Entry) > 32), SegmentedMemoTable<Entry>, MemoTable<Entry>> memo;
     mutable Units units;
     mutable std::conditional_t<with_filters, DerivedFilters, NoUnits> derived_filters;
     SearchStatistics statistics;

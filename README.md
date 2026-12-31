@@ -14,9 +14,9 @@ a data set: the generators are deterministic, and the statistics of the Join Ord
 - a C++20 compiler and CMake 3.20 or newer (we used GCC 15.2 and CMake 4.2; Clang also works)
 - Python 3.8 or newer, without additional packages
 - on macOS, `xcode-select --install` provides the compiler and Python, and `brew install cmake` provides CMake
-- memory: less than 8 GiB for the quick test and 64 GiB for the full run. TDBypass with all extensions needs 58 GiB for
-  query 36 of Nested Joins with n = 16, 25 GiB for query 42 and at most 8 GiB for every other query. The other steps used
-  up to 37 GiB with 96 parallel runs; fewer parallel runs need less.
+- memory: less than 8 GiB for the quick test and 20 GiB for the full run. TDBypass with all extensions needs 20 GiB for
+  query 36 of Nested Joins with n = 16, 13 GiB for query 42 and less than 5 GiB for every other query. The other steps
+  use up to 30 GiB with 96 parallel runs; fewer parallel runs need less.
 
 ## Quick test
 
@@ -34,8 +34,8 @@ This runs the experiments of the paper one after the other and prints the tables
 `results/tables.txt`. It takes about an hour on our machine. With fewer cores, mainly `costs` and `times` take longer,
 because FIX needs about 4 to 15 seconds for each query with n = 10.
 
-With less than 64 GiB of memory, run the first 35 queries only, which leaves out the two largest ones. The numbers then
-differ from the paper because they average over fewer queries:
+With less than 20 GiB of free memory, run the first 35 queries only, which leaves out the two largest ones. The numbers
+then differ from the paper because they average over fewer queries:
 
     QUERIES=35 OUT=results_35 ./reproduce.sh
 
@@ -77,7 +77,7 @@ Environment variables change the size of the run:
 | `QUERIES` | 50 | queries per workload and size |
 | `OUT` | `results` | directory of the CSV files; use a new one for every number of queries |
 | `JOBS` | number of cores | parallel runs in the steps that measure no times |
-| `LARGE_JOBS` | one per 64 GiB of memory, at least 1 | parallel runs of TDBypass with all extensions for n = 16 |
+| `LARGE_JOBS` | one per 24 GiB of memory, at least 1 | parallel runs of TDBypass with all extensions for n = 16 |
 | `FIX_JOBS` | a quarter of the cores | parallel runs of FIX for n = 10 in Table 6 |
 | `CONDITIONAL_SIZES` | `9 11 13 15` | sizes of the Conditional workloads from n = 8 on, in Tables 3, 5 and 11 |
 
